@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DIY Kiro Bee デモ</title>
+<style>
+  :root { --bg:#0f1115; --card:#1a1d24; --muted:#8b93a5; --fg:#f2f4f8; --accent:#ffc83d; --ok:#4ade80; --err:#f87171; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif; }
+  header { display:flex; align-items:baseline; gap:16px; padding:20px 32px; border-bottom:1px solid #262b36; }
+  header h1 { margin:0; font-size:28px; }
+  header .sub { color:var(--muted); font-size:16px; }
+  header .live { margin-left:auto; font-size:14px; color:var(--muted); }
+  main { display:grid; grid-template-columns: 2fr 1fr; gap:24px; padding:24px 32px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border-radius:16px; padding:24px 28px; }
+  .steps { display:flex; gap:8px; margin-bottom:20px; flex-wrap:wrap; }
+  .step { padding:6px 14px; border-radius:999px; background:#262b36; color:var(--muted); font-size:15px; }
+  .step.active { background:var(--accent); color:#1a1300; font-weight:700; animation:pulse 1.2s infinite; }
+  .step.done { background:#1f3a2a; color:var(--ok); }
+  .step.error { background:#4a1f1f; color:var(--err); }
+  @keyframes pulse { 50% { opacity:.55; } }
+  h2 { margin:0 0 4px; font-size:32px; }
+  .meta { color:var(--muted); font-size:15px; margin-bottom:18px; }
+  .lines { font-size:26px; line-height:1.6; margin:0 0 20px; padding-left:1.4em; }
+  h3 { font-size:16px; color:var(--accent); margin:18px 0 6px; letter-spacing:.05em; }
+  ul { margin:0; padding-left:1.2em; font-size:20px; line-height:1.7; }
+  .todo { list-style:none; padding-left:0; }
+  .transcript { font-size:17px; line-height:1.8; color:#cfd5e2; white-space:pre-wrap; }
+  .empty { color:var(--muted); font-size:22px; padding:40px 0; text-align:center; }
+  .hist { list-style:none; padding:0; margin:0; }
+  .hist li { padding:12px 0; border-bottom:1px solid #262b36; cursor:pointer; font-size:17px; }
+  .hist li:hover { color:var(--accent); }
+  .hist .t { color:var(--muted); font-size:13px; display:block; }
+  .err { color:var(--err); font-size:18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>⌚ DIY Kiro Bee</h1>
+  <span class="sub">M5Stack Core2 + AWS（Transcribe / Bedrock）</span>
+  <span class="live" id="live">接続中…</span>
+</header>
+<main>
+  <section class="card" id="main"><div class="empty">録音を待っています…</div></section>
+  <aside class="card"><h3 style="margin-top:0">履歴</h3><ul class="hist" id="hist"></ul></aside>
+</main>
+<footer style="padding:0 32px 24px;color:var(--muted);font-size:13px">個人が作った非公式の DIY プロジェクトです。AWS の Kiro、Amazon の Bee とは関係ありません。</footer>
+<script>
+"use strict";
+const STEPS = [
+  ["waiting_upload", "① 録音・送信"],
+  ["transcribing", "② 文字起こし"],
+  ["summarizing", "③ 要約"],
+  ["done", "④ 完了"],
+];
+let items = [];
+let selectedId = null;   // null = 常に最新を表示
+
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;   // innerHTML は使わない
+  return e;
+};
+
+function fmtTime(ms) {
+  if (!ms) return "";
+  return new Date(ms).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", hour12: false });
+}
+
+function elapsedSec(item) {
+  const t = item.timeline || {};
+  if (t.created && t.summarized) return Math.round((t.summarized - t.created) / 1000);
+  return null;
+}
+
+function renderSteps(item) {
+  const box = el("div", "steps");
+  const idx = STEPS.findIndex(s => s[0] === item.stage);
+  STEPS.forEach(([key, label], i) => {
+    let cls = "step";
+    if (item.status === "error" && i === Math.max(idx, 0)) cls += " error";
+    else if (item.status === "done" || i < idx) cls += " done";
+    else if (i === idx) cls += " active";
+    box.appendChild(el("span", cls, label));
+  });
+  return box;
+}
+
+function renderMain(item) {
+  const main = document.getElementById("main");
+  main.replaceChildren();
+  if (!item) { main.appendChild(el("div", "empty", "録音を待っています…")); return; }
+
+  main.appendChild(renderSteps(item));
+  main.appendChild(el("h2", "", item.title || "処理中…"));
+  const sec = elapsedSec(item);
+  const modelName = (item.model || "").replace(/^(jp|global|us)\./, "").replace(/-v\d.*$/, "");
+  const llm = item.summary_ms ? `　要約モデル ${modelName}（${(item.summary_ms / 1000).toFixed(1)} 秒）` : "";
+  main.appendChild(el("div", "meta",
+    fmtTime((item.timeline || {}).created) + (sec !== null ? `　送信から要約まで ${sec} 秒` : "") + llm));
+
+  if (item.status === "error") {
+    main.appendChild(el("div", "err", item.error || "エラーが発生しました"));
+    return;
+  }
+  if (item.summary_lines && item.summary_lines.length) {
+    main.appendChild(el("h3", "", "3行要約"));
+    const ol = el("ol", "lines");
+    item.summary_lines.forEach(l => ol.appendChild(el("li", "", l)));
+    main.appendChild(ol);
+  }
+  if (item.key_points && item.key_points.length) {
+    main.appendChild(el("h3", "", "キーポイント"));
+    const ul = el("ul");
+    item.key_points.forEach(p => ul.appendChild(el("li", "", p)));
+    main.appendChild(ul);
+  }
+  if (item.todos && item.todos.length) {
+    main.appendChild(el("h3", "", "ToDo"));
+    const ul = el("ul", "todo");
+    item.todos.forEach(t => ul.appendChild(el("li", "", "□ " + t)));
+    main.appendChild(ul);
+  }
+  if (item.status === "done" && !(item.summary_lines || []).length && item.summary) {
+    main.appendChild(el("div", "err", item.summary));
+  }
+  if (item.transcript) {
+    main.appendChild(el("h3", "", "文字起こし"));
+    main.appendChild(el("div", "transcript", item.transcript));
+  }
+}
+
+function renderHistory() {
+  const ul = document.getElementById("hist");
+  ul.replaceChildren();
+  items.forEach(it => {
+    const li = el("li");
+    li.appendChild(el("span", "", it.title || (it.status === "processing" ? "処理中…" : "(無題)")));
+    li.appendChild(el("span", "t", fmtTime((it.timeline || {}).created)));
+    li.onclick = () => { selectedId = (selectedId === it.id) ? null : it.id; render(); };
+    ul.appendChild(li);
+  });
+}
+
+function render() {
+  const item = selectedId ? items.find(i => i.id === selectedId) : items[0];
+  renderMain(item);
+  renderHistory();
+}
+
+async function poll() {
+  const live = document.getElementById("live");
+  try {
+    const res = await fetch("/api/recordings", { cache: "no-store" });
+    if (!res.ok) throw new Error(res.status);
+    items = (await res.json()).recordings || [];
+    live.textContent = "● LIVE " + new Date().toLocaleTimeString("ja-JP", { hour12: false });
+    render();
+  } catch (e) {
+    live.textContent = "接続エラー（再試行中）";
+  }
+}
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>

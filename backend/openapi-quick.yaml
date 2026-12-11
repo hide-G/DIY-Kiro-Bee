@@ -1,0 +1,66 @@
+openapi: 3.0.1
+info:
+  title: DIY Kiro Bee API
+  description: 個人の非公式 DIY プロジェクト「DIY Kiro Bee」（腕時計型ボイスレコーダー）の録音ノートを読み取る。Amazon Quick のカスタムアクションコネクタ用。
+  version: "1.0"
+servers:
+  # デプロイ後に ApiBaseUrl の値へ置き換える
+  - url: https://REPLACE_ME.execute-api.ap-northeast-1.amazonaws.com/prod
+security:
+  - ApiKeyAuth: []
+paths:
+  /recordings:
+    get:
+      operationId: listRecordings
+      summary: 直近の録音ノート一覧（新しい順）。タイトル・要約・ToDo・文字起こしを含む。
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recordings:
+                    type: array
+                    items: { $ref: "#/components/schemas/Recording" }
+  /recordings/{id}:
+    get:
+      operationId: getRecording
+      summary: 録音ノート1件を取得する
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, example: "20261212-153012-ab12cd" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Recording" }
+        "404":
+          description: Not found
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+  schemas:
+    Recording:
+      type: object
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [processing, done, error] }
+        title: { type: string }
+        summary: { type: string, description: 3行要約とキーポイントを整形したテキスト }
+        summary_lines: { type: array, items: { type: string } }
+        key_points: { type: array, items: { type: string } }
+        todos: { type: array, items: { type: string } }
+        transcript: { type: string }

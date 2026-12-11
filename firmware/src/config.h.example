@@ -1,0 +1,55 @@
+// DIY Kiro Bee 設定ファイル
+// このファイルを src/config.h にコピーして値を書き換える。config.h は .gitignore 済み。
+//   cp src/config.h.example src/config.h
+#pragma once
+
+// ---- Wi-Fi（2.4GHz のみ。ESP32 は 5GHz 非対応）----
+#define WIFI_SSID     "your-ssid"
+#define WIFI_PASSWORD "your-password"
+
+// ---- バックエンド（sam deploy の Outputs から取得）----
+// ApiBaseUrl の値。末尾に / を付けない。
+#define API_BASE_URL  "https://xxxxxxxxxx.execute-api.ap-northeast-1.amazonaws.com/prod"
+// GetApiKeyCommand の出力値
+#define API_KEY       "your-api-key"
+
+// ---- 時刻 ----
+#define NTP_SERVER    "ntp.nict.jp"
+#define TZ_INFO       "JST-9"
+
+// ---- 録音 ----
+#define MAX_RECORD_SECONDS 180   // 上限の希望値。16kHz/16bit/mono は 1秒 = 32KB
+// 注意: ESP32 は PSRAM の先頭 4MiB しか使えないため、実際の上限は空き容量で自動的に切り詰められる
+// （Core2 では約110秒）。起動画面に実際の最大録音秒数が出る。
+// 音量が小さい場合に録音後に自動で持ち上げる（1: する / 0: しない）
+#define MIC_NORMALIZE 1
+// マイク感度を M5Unified の既定値から変えたい場合だけ有効にする（既定は未定義）
+// #define MIC_MAGNIFICATION 16
+
+// ---- モーション（IMU: MPU6886）----
+// 手首をシャカシャカ振ると録音が始まる（待機画面と結果画面で有効）
+#define ENABLE_SHAKE_TO_RECORD 1
+#define SHAKE_PEAKS 3            // 1.5秒以内に何回強く振ると反応するか
+#define SHAKE_THRESHOLD_G 1.0    // 重力(1g)からのズレがこれ以上の動きを1回と数える。小さいほど敏感
+// 1: 録音中に振っても停止する。腕を動かして話すと誤停止するので既定は 0（停止はタップ）
+#define SHAKE_STOPS_RECORDING 0
+// 待機中、本体を傾けると Kiro が傾けた方を見る
+#define ENABLE_TILT_GAZE 1
+#define TILT_INVERT 0            // Kiro が逆を見る場合は 1 にする
+
+// ---- 画面の向き ----
+// 1: 画面の上下を逆にする（バンドを逆向きに付けた場合）。
+// 待機画面で時計を長押し（約1.2秒）すると、あとから切り替えられる。切り替えた向きは本体に保存され、こちらより優先される。
+#define SCREEN_FLIP 0
+
+// ---- 結果取得 ----
+#define POLL_INTERVAL_MS 2000
+#define POLL_TIMEOUT_MS  150000  // 録音データ送信後、この時間を過ぎたらエラー扱い
+
+// ---- microSD（1: あればバックアップ保存する / 0: 使わない）----
+#define ENABLE_SD_BACKUP 1
+
+// ---- TLS ----
+// 0: Amazon Root CA 1 で証明書を検証する（推奨）
+// 1: 検証しない（原因切り分け用。本番では使わない）
+#define TLS_INSECURE 0

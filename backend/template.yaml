@@ -1,0 +1,306 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  DIY Kiro Bee - 腕時計型AIボイスレコーダーのバックエンド（LTデモ用の最小構成）。
+  API Gateway(APIキー) + Lambda(Python 3.12) + S3 + Transcribe + Bedrock。
+
+Parameters:
+  SummaryModel:
+    Type: String
+    Default: haiku-4-5
+    AllowedValues: [haiku-4-5, nova-2-lite, ergo]
+    Description: >
+      要約に使うモデル。haiku-4-5 = Claude Haiku 4.5（日本国内クロスリージョン推論）、
+      nova-2-lite = Amazon Nova 2 Lite（同）、
+      ergo = Amazon Ergo（Global クロスリージョン推論のみ。処理が日本国外になる場合がある）。
+  BedrockModelId:
+    Type: String
+    Default: ""
+    Description: （任意）上の一覧にないモデルを使うときの モデルID/推論プロファイルID。指定すると SummaryModel より優先される。
+  RetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    Description: 文字起こし・要約(items/, notes/)を S3 に残す日数。音声と Transcribe 出力は 1 日で自動削除。
+  DemoSiteEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: LT用デモサイト（認証なし）を有効にするか。LT が終わったら false にする。
+  CrewWebhookUrl:
+    Type: String
+    Default: ""
+    Description: （任意）Kiro Crew の Webhook URL 例 https://<host>/api/hooks/agent
+  CrewWebhookToken:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: （任意）Kiro Crew の Webhook Bearer トークン
+  CrewWebhookSigningSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: （任意）Kiro Crew の Webhook 署名シークレット（署名必須トークンの場合）
+
+Conditions:
+  HasCustomModelId: !Not [!Equals [!Ref BedrockModelId, ""]]
+
+Mappings:
+  # 東京(ap-northeast-1)から呼べる推論プロファイルID。jp. = 東京・大阪の範囲に閉じる
+  ModelIds:
+    haiku-4-5:
+      Id: jp.anthropic.claude-haiku-4-5-20251001-v1:0
+    nova-2-lite:
+      Id: jp.amazon.nova-2-lite-v1:0
+    ergo:
+      Id: global.amazon.ergo-1.0
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 30
+    CodeUri: src/
+    Environment:
+      Variables:
+        BUCKET_NAME: !Sub "diy-kiro-bee-${AWS::AccountId}-${AWS::Region}"
+        BEDROCK_MODEL_ID: !If [HasCustomModelId, !Ref BedrockModelId, !FindInMap [ModelIds, !Ref SummaryModel, Id]]
+
+Resources:
+  # ------------------------------------------------------------------ S3
+  # 名前を固定にしているのは、S3 イベント通知と Lambda の環境変数の循環参照を避けるため。
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "diy-kiro-bee-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-audio
+            Status: Enabled
+            Prefix: recordings/
+            ExpirationInDays: 1
+          - Id: expire-transcribe-output
+            Status: Enabled
+            Prefix: transcripts/
+            ExpirationInDays: 1
+          - Id: expire-items
+            Status: Enabled
+            Prefix: items/
+            ExpirationInDays: !Ref RetentionDays
+          - Id: expire-notes
+            Status: Enabled
+            Prefix: notes/
+            ExpirationInDays: !Ref RetentionDays
+          - Id: abort-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  # ------------------------------------------------------------------ API
+  RecordingsApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      OpenApiVersion: "3.0.1"
+      Auth:
+        ApiKeyRequired: true
+
+  ApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    DependsOn: RecordingsApiprodStage
+    Properties:
+      Enabled: true
+      StageKeys:
+        - RestApiId: !Ref RecordingsApi
+          StageName: prod
+
+  UsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: RecordingsApiprodStage
+    Properties:
+      UsagePlanName: !Sub "${AWS::StackName}-plan"
+      ApiStages:
+        - ApiId: !Ref RecordingsApi
+          Stage: prod
+      Throttle:
+        RateLimit: 5
+        BurstLimit: 10
+      Quota:
+        Limit: 2000
+        Period: DAY
+
+  UsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref ApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UsagePlan
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: api.handler
+      Timeout: 15
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/recordings/*"
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/items/*"
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}"
+      Events:
+        Create:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RecordingsApi
+            Path: /recordings
+            Method: POST
+        List:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RecordingsApi
+            Path: /recordings
+            Method: GET
+        Get:
+          Type: Api
+          Properties:
+            RestApiId: !Ref RecordingsApi
+            Path: /recordings/{id}
+            Method: GET
+
+  # ------------------------------------------------------- パイプライン
+  StartTranscribeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pipeline.start_transcribe
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/recordings/*"
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/transcripts/*"
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/items/*"
+            - Effect: Allow
+              Action: transcribe:StartTranscriptionJob
+              Resource: "*"
+      Events:
+        WavUploaded:
+          Type: S3
+          Properties:
+            Bucket: !Ref Bucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: recordings/
+                  - Name: suffix
+                    Value: .wav
+
+  SummarizeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: pipeline.summarize
+      Timeout: 120
+      Environment:
+        Variables:
+          CREW_WEBHOOK_URL: !Ref CrewWebhookUrl
+          CREW_WEBHOOK_TOKEN: !Ref CrewWebhookToken
+          CREW_WEBHOOK_SIGNING_SECRET: !Ref CrewWebhookSigningSecret
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/transcripts/*"
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/items/*"
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/notes/*"
+            - Effect: Allow
+              Action: transcribe:GetTranscriptionJob
+              Resource: "*"
+            # クロスリージョン推論: 推論プロファイルと、ルーティング先の基盤モデルを許可
+            # （Global プロファイルの基盤モデル ARN はリージョン部分が空）
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:
+                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                - "arn:aws:bedrock:*::foundation-model/anthropic.*"
+                - "arn:aws:bedrock:*::foundation-model/amazon.*"
+                - "arn:aws:bedrock:::foundation-model/anthropic.*"
+                - "arn:aws:bedrock:::foundation-model/amazon.*"
+      Events:
+        TranscribeFinished:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [aws.transcribe]
+              detail-type: [Transcribe Job State Change]
+              detail:
+                TranscriptionJobStatus: [COMPLETED, FAILED]
+
+  # ------------------------------------------------------ デモサイト
+  DemoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: demo.handler
+      Timeout: 15
+      Environment:
+        Variables:
+          DEMO_SITE_ENABLED: !Ref DemoSiteEnabled
+      FunctionUrlConfig:
+        AuthType: NONE
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}/items/*"
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !Sub "arn:aws:s3:::diy-kiro-bee-${AWS::AccountId}-${AWS::Region}"
+
+  # 2025年10月以降の Function URL は lambda:InvokeFunctionUrl に加えて lambda:InvokeFunction も必要
+  DemoFunctionUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DemoFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  ApiBaseUrl:
+    Description: デバイスの config.h の API_BASE_URL に設定する
+    Value: !Sub "https://${RecordingsApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+  ApiKeyId:
+    Description: APIキーのID（値は下の GetApiKeyCommand で取得）
+    Value: !Ref ApiKey
+  GetApiKeyCommand:
+    Description: APIキーの値を表示するコマンド
+    Value: !Sub "aws apigateway get-api-key --api-key ${ApiKey} --include-value --query value --output text --region ${AWS::Region}"
+  DemoSiteUrl:
+    Description: LT用デモサイト（認証なし。URLを知っていれば誰でも見られる）
+    Value: !GetAtt DemoFunctionUrl.FunctionUrl
+  BucketName:
+    Description: 録音・文字起こし・ノートの保存先（notes/ に Markdown が入る）
+    Value: !Sub "diy-kiro-bee-${AWS::AccountId}-${AWS::Region}"
